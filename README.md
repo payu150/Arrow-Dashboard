@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 
   # EMS
 
@@ -15,3 +16,7 @@
 
   See `SUPABASE_SETUP.md`.
   
+=======
+# Arrow-Dashboard
+Employee management and performance tracking portal.
+>>>>>>> 8fc63af647ba1b21037c623be10dbb0a74b63260
