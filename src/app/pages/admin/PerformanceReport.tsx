@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
+import { Modal } from '../../components/ui/Modal';
 import { DataTable, Column } from '../../components/admin/DataTable';
 import { FilterBar } from '../../components/admin/FilterBar';
 import { FileSpreadsheet, XCircle, Upload } from 'lucide-react';
@@ -277,6 +278,49 @@ function buildTaskMetric(
   };
 }
 
+function buildDailyAssignmentList(
+  employeeId: string,
+  date: string,
+  assignments: TaskAssignment[],
+  eods: EODEntry[],
+  tasks: Task[],
+) {
+  const orderedTaskIds: string[] = [];
+  if (eods.length > 0) {
+    // When EOD exists for the day, treat EOD task mapping as the source of truth.
+    // This ensures corrected task swaps replace old task view instead of adding extras.
+    eods.forEach((entry) => {
+      if (!orderedTaskIds.includes(entry.taskId)) orderedTaskIds.push(entry.taskId);
+    });
+  } else {
+    assignments.forEach((assignment) => {
+      if (!orderedTaskIds.includes(assignment.taskId)) orderedTaskIds.push(assignment.taskId);
+    });
+  }
+
+  return orderedTaskIds.slice(0, 3).map((taskId) => {
+    const existingAssignment = assignments.find((assignment) => assignment.taskId === taskId);
+    if (existingAssignment) return existingAssignment;
+    const task = tasks.find((item) => item.id === taskId);
+    if (!task) return undefined;
+    return {
+      id: 'synthetic-' + employeeId + '-' + date + '-' + taskId,
+      employeeId,
+      projectId: task.projectId,
+      taskId,
+      duration: 'Daily' as const,
+      startDate: date,
+      endDate: date,
+      status: 'Active' as const,
+      taskType: task.type,
+      taskComplexity: task.complexity,
+      taskWeightage: task.weightage,
+      targetCount: task.targetCount === 'N/A' ? null : Number(task.targetCount),
+      targetTimeCount: task.targetTimeCount === 'N/A' ? null : Number(task.targetTimeCount),
+    };
+  }).filter((item): item is TaskAssignment => !!item);
+}
+
 export default function PerformanceReport() {
   const today = todayISO();
   const yesterday = yesterdayISO();
@@ -286,6 +330,7 @@ export default function PerformanceReport() {
     tasks,
     eodEntries: allEODEntries,
     taskAssignments,
+    correctEODEntry,
     attendance: allAttendance,
     isLoading,
     error: dataError,
@@ -313,6 +358,16 @@ export default function PerformanceReport() {
   const [appliedResultProjectFilter, setAppliedResultProjectFilter] = useState('');
   const [appliedResultTaskFilter, setAppliedResultTaskFilter] = useState('');
   const [hasAppliedResultFilters, setHasAppliedResultFilters] = useState(false);
+  const [isCorrectionOpen, setIsCorrectionOpen] = useState(false);
+  const [isSavingCorrection, setIsSavingCorrection] = useState(false);
+  const [correctionEmployeeId, setCorrectionEmployeeId] = useState('');
+  const [correctionDate, setCorrectionDate] = useState(yesterday);
+  const [correctionEntryId, setCorrectionEntryId] = useState('');
+  const [correctionTaskId, setCorrectionTaskId] = useState('');
+  const [correctionTimeSpent, setCorrectionTimeSpent] = useState('');
+  const [correctionCount, setCorrectionCount] = useState('');
+  const [correctionTimeCount, setCorrectionTimeCount] = useState('');
+  const [correctionComment, setCorrectionComment] = useState('');
 
   const monthDates = useMemo(() => {
     const year = Number(selectedYear);
@@ -374,7 +429,9 @@ export default function PerformanceReport() {
 
         if ((appliedResultProjectFilter || appliedResultTaskFilter) && assignments.length === 0 && eodEntries.length === 0) return;
 
-        const assignedTaskNames = assignments
+        const dailyAssignments = buildDailyAssignmentList(employee.id, targetDate, assignments, eodEntries, tasks);
+
+        const assignedTaskNames = dailyAssignments
           .map((assignment) => tasks.find((task) => task.id === assignment.taskId)?.name || 'Unknown Task')
           .filter((taskName, index, list) => list.indexOf(taskName) === index);
 
@@ -389,9 +446,6 @@ export default function PerformanceReport() {
         const normalizedStatus =
           attendanceStatus === 'On Leave' ? 'Absent' : attendanceStatus;
         const isZeroDay = normalizedStatus === 'Absent' || normalizedStatus === 'Holiday' || isFixedOffDay(targetDate);
-        const dailyAssignments = assignments
-          .filter((assignment, index, list) => list.findIndex((item) => item.taskId === assignment.taskId) === index)
-          .slice(0, 3);
         const metrics = dailyAssignments.map((assignment) => {
           const task = tasks.find((item) => item.id === assignment.taskId);
           const entry = eodEntries.find((item) => item.taskId === assignment.taskId);
@@ -566,6 +620,67 @@ export default function PerformanceReport() {
     setAppliedResultTaskFilter(resultTaskFilter);
     setHasAppliedResultFilters(true);
     toast.success('Results filters applied.');
+  };
+
+  const correctionEntries = useMemo(() => {
+    if (!correctionEmployeeId || !correctionDate) return [];
+    return allEODEntries.filter((entry) => entry.employeeId === correctionEmployeeId && entry.date === correctionDate);
+  }, [allEODEntries, correctionDate, correctionEmployeeId]);
+
+  const correctionAssignableTasks = useMemo(
+    () =>
+      tasks
+        .filter((task) => task.status === 'Active')
+        .map((task) => {
+          const project = projects.find((projectItem) => projectItem.id === task.projectId);
+          return {
+            id: task.id,
+            name: project ? `${task.name} (${project.name})` : task.name,
+          };
+        }),
+    [projects, tasks],
+  );
+
+  const handleSelectCorrectionEntry = (entryId: string) => {
+    setCorrectionEntryId(entryId);
+    const selected = correctionEntries.find((entry) => entry.id === entryId);
+    if (!selected) return;
+    setCorrectionTaskId(selected.taskId);
+    setCorrectionTimeSpent(String(selected.timeSpent ?? ''));
+    setCorrectionCount(selected.count == null ? '' : String(selected.count));
+    setCorrectionTimeCount(selected.timeCount == null ? '' : String(selected.timeCount));
+    setCorrectionComment(selected.comment || '');
+  };
+
+  const handleSaveCorrection = async () => {
+    if (!correctionEmployeeId || !correctionDate || !correctionEntryId || !correctionTaskId) {
+      toast.error('Select employee, date, entry and corrected task.');
+      return;
+    }
+    const timeSpent = Number(correctionTimeSpent);
+    if (!Number.isFinite(timeSpent) || timeSpent <= 0) {
+      toast.error('Enter valid Time Spent in hours.');
+      return;
+    }
+    setIsSavingCorrection(true);
+    try {
+      await correctEODEntry({
+        entryId: correctionEntryId,
+        employeeId: correctionEmployeeId,
+        date: correctionDate,
+        taskId: correctionTaskId,
+        timeSpent,
+        count: correctionCount === '' ? null : Number(correctionCount),
+        timeCount: correctionTimeCount === '' ? null : Number(correctionTimeCount),
+        comment: correctionComment,
+      });
+      toast.success('EOD correction saved and report refreshed.');
+      setIsCorrectionOpen(false);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Unable to save correction.');
+    } finally {
+      setIsSavingCorrection(false);
+    }
   };
 
   // Export updated to match Report Dashboard.xlsx (Data/Attendance/Performance Report/IPR),
@@ -749,9 +864,7 @@ export default function PerformanceReport() {
 
         const assignments = assignmentsFor(employee.id, date);
         const eods = eodsFor(employee.id, date);
-        const dailyAssignments = assignments
-          .filter((assignment, index, list) => list.findIndex((item) => item.taskId === assignment.taskId) === index)
-          .slice(0, 3);
+        const dailyAssignments = buildDailyAssignmentList(employee.id, date, assignments, eods, tasks);
 
         const row: ExcelCell[] = [employee.name, employee.employeeCode, formatDDMMYYYY(date)];
 
@@ -1080,6 +1193,9 @@ export default function PerformanceReport() {
             <p className="text-sm text-gray-600 mt-1">Analyze attendance, assigned tasks, EOD submissions, and productivity</p>
           </div>
           <div className="flex flex-col sm:flex-row gap-2 sm:justify-end">
+            <Button onClick={() => setIsCorrectionOpen(true)} variant="secondary" className="flex items-center justify-center gap-2">
+              EOD Correction
+            </Button>
             <Button onClick={handleExportToExcel} disabled={!showResults} className="flex items-center justify-center gap-2">
               <FileSpreadsheet className="w-4 h-4" />
               Export to Excel
@@ -1207,6 +1323,75 @@ export default function PerformanceReport() {
           </CardContent>
         </Card>
       )}
+
+      <Modal
+        isOpen={isCorrectionOpen}
+        onClose={() => setIsCorrectionOpen(false)}
+        title="EOD Correction Desk"
+        footer={
+          <div className="flex justify-end gap-2">
+            <Button variant="secondary" onClick={() => setIsCorrectionOpen(false)}>Cancel</Button>
+            <Button onClick={handleSaveCorrection} disabled={isSavingCorrection}>
+              {isSavingCorrection ? 'Saving...' : 'Save Correction'}
+            </Button>
+          </div>
+        }
+      >
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-sm text-gray-700 mb-1.5">Employee</label>
+            <select className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionEmployeeId} onChange={(e) => {
+              setCorrectionEmployeeId(e.target.value);
+              setCorrectionEntryId('');
+              setCorrectionTaskId('');
+            }}>
+              <option value="">Select Employee</option>
+              {allEmployees.filter((e) => e.status === 'Active').map((e) => <option key={e.id} value={e.id}>{e.name}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="block text-sm text-gray-700 mb-1.5">Date</label>
+            <input className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" type="date" value={correctionDate} onChange={(e) => {
+              setCorrectionDate(e.target.value);
+              setCorrectionEntryId('');
+              setCorrectionTaskId('');
+            }} />
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-sm text-gray-700 mb-1.5">Existing EOD Entry</label>
+            <select className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionEntryId} onChange={(e) => handleSelectCorrectionEntry(e.target.value)}>
+              <option value="">Select entry</option>
+              {correctionEntries.map((entry) => {
+                const t = tasks.find((task) => task.id === entry.taskId);
+                return <option key={entry.id} value={entry.id}>{(t?.name || 'Unknown Task') + ` | Time: ${entry.timeSpent}h`}</option>;
+              })}
+            </select>
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-sm text-gray-700 mb-1.5">Correct Task</label>
+            <select className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionTaskId} onChange={(e) => setCorrectionTaskId(e.target.value)}>
+              <option value="">Select corrected task</option>
+              {correctionAssignableTasks.map((task) => <option key={task.id} value={task.id}>{task.name}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="block text-sm text-gray-700 mb-1.5">Time Spent (h)</label>
+            <input className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionTimeSpent} onChange={(e) => setCorrectionTimeSpent(e.target.value)} />
+          </div>
+          <div>
+            <label className="block text-sm text-gray-700 mb-1.5">Count</label>
+            <input className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionCount} onChange={(e) => setCorrectionCount(e.target.value)} />
+          </div>
+          <div>
+            <label className="block text-sm text-gray-700 mb-1.5">Task Duration (mins)</label>
+            <input className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionTimeCount} onChange={(e) => setCorrectionTimeCount(e.target.value)} />
+          </div>
+          <div className="md:col-span-2">
+            <label className="block text-sm text-gray-700 mb-1.5">Comment</label>
+            <input className="w-full px-3 py-2 bg-gray-50 border border-gray-300 rounded-lg" value={correctionComment} onChange={(e) => setCorrectionComment(e.target.value)} />
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

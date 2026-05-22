@@ -108,6 +108,17 @@ interface EODSubmission {
   productivity?: number | null;
 }
 
+interface EODCorrectionInput {
+  entryId: string;
+  employeeId: string;
+  date: string;
+  taskId: string;
+  timeSpent: number;
+  count?: number | null;
+  timeCount?: number | null;
+  comment?: string;
+}
+
 interface PerformanceImportRow {
   employeeCode: string;
   date: string;
@@ -151,6 +162,7 @@ interface EmsDataContextType {
   ) => Promise<void>;
   deleteTaskAssignment: (assignmentId: string) => Promise<void>;
   submitEODEntries: (employeeId: string, date: string, entries: EODSubmission[]) => Promise<void>;
+  correctEODEntry: (payload: EODCorrectionInput) => Promise<void>;
   importPerformanceData: (rows: PerformanceImportRow[]) => Promise<{ imported: number; skipped: number }>;
 }
 
@@ -974,6 +986,92 @@ export function EmsDataProvider({ children }: { children: ReactNode }) {
     [employees, refresh, taskAssignments, tasks],
   );
 
+  const correctEODEntry = useCallback(
+    async (payload: EODCorrectionInput) => {
+      const assignment = taskAssignments.find((item) =>
+        item.employeeId === payload.employeeId &&
+        item.taskId === payload.taskId &&
+        item.status === 'Active' &&
+        payload.date >= item.startDate &&
+        payload.date <= item.endDate,
+      );
+
+      const task = tasks.find((item) => item.id === payload.taskId);
+      if (!task) throw new Error('Selected task not found.');
+
+      // If corrected task already has a row for the same employee/date, merge into it and
+      // remove the source row to maintain single row per employee/date/task.
+      const { data: conflictRows, error: conflictQueryError } = await supabase
+        .from('eod_entries')
+        .select('id,time_spent,count,time_count,comment')
+        .eq('employee_id', payload.employeeId)
+        .eq('date', payload.date)
+        .eq('task_id', payload.taskId)
+        .neq('id', payload.entryId)
+        .limit(1);
+
+      if (conflictQueryError) throw conflictQueryError;
+      const conflictRow = conflictRows?.[0];
+
+      if (conflictRow) {
+        const mergedTimeSpent = Number(payload.timeSpent) || 0;
+        const mergedCount = payload.count ?? null;
+        const mergedTimeCount = payload.timeCount ?? null;
+        const mergedComment = payload.comment ?? '';
+
+        const { error: conflictUpdateError } = await supabase
+          .from('eod_entries')
+          .update({
+            project_id: task.projectId,
+            assignment_id: assignment?.id ?? null,
+            time_spent: mergedTimeSpent,
+            count: mergedCount,
+            time_count: mergedTimeCount,
+            comment: mergedComment,
+            productivity: null,
+            status: 'Submitted',
+          })
+          .eq('id', conflictRow.id);
+
+        if (conflictUpdateError) throw conflictUpdateError;
+
+        const { error: deleteSourceError } = await supabase
+          .from('eod_entries')
+          .delete()
+          .eq('id', payload.entryId)
+          .eq('employee_id', payload.employeeId)
+          .eq('date', payload.date);
+
+        if (deleteSourceError) throw deleteSourceError;
+        await refresh(true);
+        return;
+      }
+
+      const updateRow = {
+        task_id: payload.taskId,
+        project_id: assignment?.projectId ?? task.projectId,
+        assignment_id: assignment?.id ?? null,
+        time_spent: payload.timeSpent,
+        count: payload.count ?? null,
+        time_count: payload.timeCount ?? null,
+        comment: payload.comment ?? '',
+        productivity: null,
+        status: 'Submitted' as const,
+      };
+
+      const { error: updateError } = await supabase
+        .from('eod_entries')
+        .update(updateRow)
+        .eq('id', payload.entryId)
+        .eq('employee_id', payload.employeeId)
+        .eq('date', payload.date);
+
+      if (updateError) throw updateError;
+      await refresh(true);
+    },
+    [refresh, taskAssignments, tasks],
+  );
+
   const value = useMemo(
     () => ({
       employees,
@@ -997,6 +1095,7 @@ export function EmsDataProvider({ children }: { children: ReactNode }) {
       replaceEmployeeAssignmentsForDate,
       deleteTaskAssignment,
       submitEODEntries,
+      correctEODEntry,
       importPerformanceData,
     }),
     [
@@ -1021,6 +1120,7 @@ export function EmsDataProvider({ children }: { children: ReactNode }) {
       replaceEmployeeAssignmentsForDate,
       deleteTaskAssignment,
       submitEODEntries,
+      correctEODEntry,
       importPerformanceData,
     ],
   );
