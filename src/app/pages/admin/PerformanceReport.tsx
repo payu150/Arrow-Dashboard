@@ -19,7 +19,7 @@ interface PerformanceRecord {
   eodCount: number;
   timeLogged: number;
   comments: string;
-  productivity: number;
+  achievedPct: number;
 }
 
 function pad2(value: number) {
@@ -386,18 +386,22 @@ export default function PerformanceReport() {
             .filter(Boolean)
             .join('; ') || 'No comments';
 
-        const productivityScores = eodEntries
-          .map((entry) => entry.productivity)
-          .filter((score): score is number => typeof score === 'number');
-        let productivity =
-          productivityScores.length > 0
-            ? productivityScores.reduce((sum, score) => sum + score, 0) / productivityScores.length
+        const normalizedStatus =
+          attendanceStatus === 'On Leave' ? 'Absent' : attendanceStatus;
+        const isZeroDay = normalizedStatus === 'Absent' || normalizedStatus === 'Holiday' || isFixedOffDay(targetDate);
+        const dailyAssignments = assignments
+          .filter((assignment, index, list) => list.findIndex((item) => item.taskId === assignment.taskId) === index)
+          .slice(0, 3);
+        const metrics = dailyAssignments.map((assignment) => {
+          const task = tasks.find((item) => item.id === assignment.taskId);
+          const entry = eodEntries.find((item) => item.taskId === assignment.taskId);
+          return buildTaskMetric(assignment, task, entry, isZeroDay);
+        });
+        const scoredTasks = metrics.filter((metric) => metric.isAssigned && metric.finalPct > 0);
+        const achievedPct =
+          scoredTasks.length > 0
+            ? round1(scoredTasks.reduce((sum, metric) => sum + metric.finalPct, 0) / scoredTasks.length)
             : 0;
-
-        if (productivity === 0 && timeLogged > 0) {
-          const expectedHours = attendanceStatus === 'Half Day' ? 4 : 8;
-          productivity = Math.min(100, (timeLogged / expectedHours) * 100);
-        }
 
         records.push({
           date: targetDate,
@@ -409,7 +413,7 @@ export default function PerformanceReport() {
           eodCount,
           timeLogged: Number(timeLogged.toFixed(2)),
           comments,
-          productivity: Math.round(productivity),
+          achievedPct,
         });
       });
     });
@@ -436,8 +440,6 @@ export default function PerformanceReport() {
   const presentCount = totalRecords > 0 ? performanceRecords.filter((record) => record.attendance === 'Present').length : 0;
   const totalTimeLogged = totalRecords > 0 ? performanceRecords.reduce((sum, record) => sum + (record.timeLogged || 0), 0) : 0;
   const eodSubmittedCount = totalRecords > 0 ? performanceRecords.filter((record) => record.timeLogged > 0).length : 0;
-  const avgProductivity =
-    totalRecords > 0 ? performanceRecords.reduce((sum, record) => sum + record.productivity, 0) / totalRecords : 0;
 
   const columns: Column<PerformanceRecord>[] = [
     { key: 'date', label: 'Date', sortable: true, render: (r) => formatDDMMYYYY(r.date) },
@@ -448,10 +450,10 @@ export default function PerformanceReport() {
     { key: 'timeLogged', label: 'Time Logged (h)', sortable: true },
     { key: 'comments', label: 'Comments' },
     {
-      key: 'productivity',
-      label: 'Productivity %',
+      key: 'achievedPct',
+      label: 'Achieved %',
       sortable: true,
-      render: (record) => <span className="text-sm text-gray-900">{record.productivity}%</span>,
+      render: (record) => <span className="text-sm text-gray-900">{record.achievedPct}%</span>,
     },
   ];
 
