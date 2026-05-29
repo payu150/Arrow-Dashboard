@@ -96,6 +96,10 @@ type TaskSaveOptions = {
   previousTargetStartDate?: string;
   previousTargetEndDate?: string;
 };
+type AssignmentSnapshotRow = Pick<
+  TaskAssignmentRow,
+  'task_type' | 'task_complexity' | 'task_weightage' | 'target_count' | 'target_time_count'
+>;
 
 interface EODSubmission {
   assignmentId?: string;
@@ -308,6 +312,44 @@ function assignmentSnapshotForTask(task: Task) {
   };
 }
 
+function assignmentSnapshotForTaskRow(row: ReturnType<typeof taskToRow>): AssignmentSnapshotRow {
+  return {
+    task_type: row.type,
+    task_complexity: row.complexity,
+    task_weightage: row.weightage,
+    target_count: row.target_count,
+    target_time_count: row.target_time_count,
+  };
+}
+
+function assignmentSnapshotFromRow(row: TaskAssignmentRow): AssignmentSnapshotRow {
+  return {
+    task_type: row.task_type,
+    task_complexity: row.task_complexity,
+    task_weightage: row.task_weightage,
+    target_count: row.target_count,
+    target_time_count: row.target_time_count,
+  };
+}
+
+function assignmentInsertRow(
+  assignment: TaskAssignmentRow,
+  startDate: string,
+  endDate: string,
+  snapshot: AssignmentSnapshotRow,
+) {
+  return {
+    employee_id: assignment.employee_id,
+    project_id: assignment.project_id,
+    task_id: assignment.task_id,
+    duration: assignment.duration,
+    start_date: startDate,
+    end_date: endDate,
+    status: assignment.status,
+    ...snapshot,
+  };
+}
+
 function isFixedOffDay(date: string) {
   const value = new Date(date + 'T00:00:00');
   const dayOfWeek = value.getDay();
@@ -365,6 +407,93 @@ function isMissingColumnError(error: unknown) {
     details.includes('target_count') ||
     details.includes('target_time_count')
   );
+}
+
+async function updateTaskAssignmentSnapshots(
+  taskId: string,
+  snapshot: AssignmentSnapshotRow,
+  scope?: { startDate: string; endDate?: string },
+) {
+  if (!scope) {
+    const { error } = await supabase
+      .from('task_assignments')
+      .update(snapshot)
+      .eq('task_id', taskId);
+
+    if (error && !isMissingColumnError(error)) throw error;
+    return;
+  }
+
+  if (scope.endDate && scope.endDate < scope.startDate) {
+    throw new Error('Previous target end date cannot be before the start date.');
+  }
+
+  let scopedQuery = supabase
+    .from('task_assignments')
+    .select('*')
+    .eq('task_id', taskId)
+    .gte('end_date', scope.startDate);
+
+  if (scope.endDate) {
+    scopedQuery = scopedQuery.lte('start_date', scope.endDate);
+  }
+
+  const { data, error } = await scopedQuery;
+  if (error) {
+    if (!isMissingColumnError(error)) throw error;
+    return;
+  }
+
+  const assignments = ((data || []) as TaskAssignmentRow[]).filter((assignment) => {
+    if (assignment.end_date < scope.startDate) return false;
+    if (scope.endDate && assignment.start_date > scope.endDate) return false;
+    return true;
+  });
+
+  for (const assignment of assignments) {
+    const updateStart = assignment.start_date > scope.startDate ? assignment.start_date : scope.startDate;
+    const scopedEnd = scope.endDate ?? assignment.end_date;
+    const updateEnd = assignment.end_date < scopedEnd ? assignment.end_date : scopedEnd;
+    const previousSnapshot = assignmentSnapshotFromRow(assignment);
+    const inserts: ReturnType<typeof assignmentInsertRow>[] = [];
+
+    if (assignment.start_date < updateStart) {
+      inserts.push(
+        assignmentInsertRow(assignment, assignment.start_date, addDaysISO(updateStart, -1), previousSnapshot),
+      );
+    }
+
+    if (updateEnd < assignment.end_date) {
+      inserts.push(
+        assignmentInsertRow(assignment, addDaysISO(updateEnd, 1), assignment.end_date, previousSnapshot),
+      );
+    }
+
+    const { error: updateError } = await supabase
+      .from('task_assignments')
+      .update({
+        start_date: updateStart,
+        end_date: updateEnd,
+        ...snapshot,
+      })
+      .eq('id', assignment.id);
+
+    if (updateError) {
+      if (!isMissingColumnError(updateError)) throw updateError;
+      return;
+    }
+
+    if (inserts.length > 0) {
+      const { error: insertError } = await supabase
+        .from('task_assignments')
+        .upsert(inserts, { onConflict: 'employee_id,task_id,start_date' });
+
+      if (insertError) {
+        if (!isMissingColumnError(insertError)) throw insertError;
+        return;
+      }
+    }
+  }
 }
 
 export function EmsDataProvider({ children }: { children: ReactNode }) {
@@ -559,37 +688,22 @@ export function EmsDataProvider({ children }: { children: ReactNode }) {
       }
 
       if (id) {
-        const assignmentSnapshot = {
-          task_type: row.type,
-          task_complexity: row.complexity,
-          task_weightage: row.weightage,
-          target_count: row.target_count,
-          target_time_count: row.target_time_count,
-        };
+        const assignmentSnapshot = assignmentSnapshotForTaskRow(row);
 
-        let assignmentQuery = supabase
-          .from('task_assignments')
-          .update(assignmentSnapshot)
-          .eq('task_id', id);
-
-        if (options?.applyToPreviousTargets) {
-          if (options.previousTargetMode === 'range') {
-            if (!options.previousTargetStartDate) {
-              throw new Error('Select a start date for the previous target update range.');
-            }
-
-            const endDate = options.previousTargetEndDate || options.previousTargetStartDate;
-            assignmentQuery = assignmentQuery
-              .lte('start_date', endDate)
-              .gte('end_date', options.previousTargetStartDate);
+        if (options?.applyToPreviousTargets && options.previousTargetMode === 'range') {
+          if (!options.previousTargetStartDate) {
+            throw new Error('Select a start date for the previous target update range.');
           }
+
+          await updateTaskAssignmentSnapshots(id, assignmentSnapshot, {
+            startDate: options.previousTargetStartDate,
+            endDate: options.previousTargetEndDate || options.previousTargetStartDate,
+          });
+        } else if (options?.applyToPreviousTargets) {
+          await updateTaskAssignmentSnapshots(id, assignmentSnapshot);
         } else {
-          assignmentQuery = assignmentQuery.gte('start_date', todayISO());
+          await updateTaskAssignmentSnapshots(id, assignmentSnapshot, { startDate: todayISO() });
         }
-
-        const { error: assignmentError } = await assignmentQuery;
-
-        if (assignmentError && !isMissingColumnError(assignmentError)) throw assignmentError;
       }
 
       await refresh(true);

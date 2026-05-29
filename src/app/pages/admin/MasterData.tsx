@@ -435,6 +435,15 @@ export default function MasterData() {
         ) {
           throw new Error('Select a start date for the previous target update range.');
         }
+        if (
+          modalMode === 'edit' &&
+          applyToPreviousTargets &&
+          previousTargetMode === 'range' &&
+          previousTargetEndDate &&
+          previousTargetEndDate < previousTargetStartDate
+        ) {
+          throw new Error('Previous target end date cannot be before the start date.');
+        }
 
         await saveTask(
           {
@@ -924,7 +933,7 @@ export default function MasterData() {
                           onChange={() => setPreviousTargetMode('all')}
                           className="h-4 w-4 border-gray-300 text-blue-600 focus:ring-blue-500"
                         />
-                        Update all previous weightages
+                        Update all previous targets
                       </label>
                       <label className="flex items-center gap-2 text-sm text-gray-700">
                         <input
